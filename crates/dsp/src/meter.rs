@@ -155,6 +155,8 @@ pub struct LoudnessMeter {
     tp_pos: Vec<usize>,
     true_peak: f32,
     max_momentary: f32,
+    /// Frames fed since the last reset.
+    frames: u64,
 }
 
 /// Loudness from mean-square energy (BS.1770 eq. 2).
@@ -233,6 +235,7 @@ impl LoudnessMeter {
             tp_pos: vec![0; channels],
             true_peak: 0.0,
             max_momentary: MIN_DB,
+            frames: 0,
         }
     }
 
@@ -263,12 +266,19 @@ impl LoudnessMeter {
         self.tp_pos.iter_mut().for_each(|p| *p = 0);
         self.true_peak = 0.0;
         self.max_momentary = MIN_DB;
+        self.frames = 0;
+    }
+
+    /// How much audio the readings cover: the seconds fed since the last reset.
+    pub fn measured_secs(&self) -> f64 {
+        self.frames as f64 / f64::from(self.sr)
     }
 
     /// Feeds planar audio. Channels beyond the meter's channel count are ignored.
     pub fn process(&mut self, io: &[Vec<f32>], frames: usize) {
         let ch = self.filters.len().min(io.len());
         let frames = io.iter().take(ch).map(Vec::len).fold(frames, usize::min);
+        self.frames = self.frames.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
         for n in 0..frames {
             for c in 0..ch {
                 let x = io.get(c).and_then(|b| b.get(n)).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -393,5 +403,100 @@ impl LoudnessMeter {
     /// Maximum true peak (4× oversampled) in dBTP.
     pub fn true_peak_db(&self) -> f32 {
         gain_to_db(self.true_peak)
+    }
+
+    /// Completes the true peak once the input has ended. The interpolator is causal: the points
+    /// between the last samples come out only as later samples arrive, so a signal that ends on a
+    /// transient reads low. This feeds zeros through the true-peak history only (the loudness
+    /// filters and blocks do not change), as if the input went on in silence. Call it before
+    /// reading [`true_peak_db`](Self::true_peak_db) at the end of an input; [`reset`](Self::reset)
+    /// starts the next one clean.
+    pub fn flush_true_peak(&mut self) {
+        for _ in 1..TP_TAPS {
+            for c in 0..self.tp_hist.len() {
+                self.true_peak_sample(c, 0.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * amp
+            })
+            .collect()
+    }
+
+    /// True peak as first written: the history shifted every sample, each phase summed on its own.
+    fn true_peak_reference(coefs: &[[f32; TP_PHASES]; TP_TAPS], x: &[f32]) -> f32 {
+        let mut h = [0.0f32; TP_TAPS];
+        let mut tp = 0.0f32;
+        for v in x.iter().map(|v| if v.is_finite() { *v } else { 0.0 }) {
+            h.copy_within(0..TP_TAPS - 1, 1);
+            h[0] = v;
+            let mut peak = v.abs();
+            for p in 0..TP_PHASES {
+                let y: f32 = coefs.iter().zip(h.iter()).map(|(c, b)| c[p] * b).sum();
+                peak = peak.max(y.abs());
+            }
+            if peak > tp {
+                tp = peak;
+            }
+        }
+        tp
+    }
+
+    /// A signal that ends on a transient: its inter-sample peaks sit between the last samples,
+    /// which the causal interpolator only reaches with later input. The flush must read what the
+    /// same signal followed by silence reads, without touching the loudness.
+    #[test]
+    fn a_flush_completes_the_true_peak_of_a_signal_that_ends_on_a_transient() {
+        let mut x = vec![0.0f32; 4_800];
+        x.extend([0.7, 0.7, -0.7, -0.7]);
+        let mut padded = x.clone();
+        padded.extend([0.0; TP_TAPS]);
+        let mut m = LoudnessMeter::new(48_000.0, 1);
+        let want = true_peak_reference(&m.tp_coefs, &padded);
+        m.process(&[x.clone()], x.len());
+        let (before, lufs) = (m.true_peak, m.integrated_lufs());
+        assert!(want > before * 1.1, "the transient's true peak is past the last sample: {before} vs {want}");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits());
+        assert_eq!(m.integrated_lufs().to_bits(), lufs.to_bits(), "loudness unchanged");
+        m.flush_true_peak();
+        assert_eq!(m.true_peak.to_bits(), want.to_bits(), "a second flush changes nothing");
+    }
+
+    #[test]
+    fn true_peak_matches_the_shifted_history() {
+        let sr = 48_000.0;
+        let len = 20_000;
+        let mut l: Vec<f32> =
+            (0..len).map(|i| 0.6 * (std::f32::consts::TAU * 0.25 * i as f32 + 0.7).sin()).zip(noise(len, 1, 0.3)).map(|(a, b)| a + b).collect();
+        let r = noise(len, 2, 0.9);
+        l[123] = f32::NAN;
+        l[4_567] = f32::INFINITY;
+        for block in [1, 7, 480, len] {
+            let mut m = LoudnessMeter::new(sr, 2);
+            let want = true_peak_reference(&m.tp_coefs, &l).max(true_peak_reference(&m.tp_coefs, &r));
+            for at in (0..len).step_by(block) {
+                let n = block.min(len - at);
+                m.process(&[l[at..at + n].to_vec(), r[at..at + n].to_vec()], n);
+            }
+            assert_eq!(m.true_peak.to_bits(), want.to_bits(), "block {block}");
+            m.reset();
+            let quiet = noise(500, 3, 0.1);
+            m.process(&[quiet.clone(), quiet.clone()], 500);
+            assert_eq!(m.true_peak.to_bits(), true_peak_reference(&m.tp_coefs, &quiet).to_bits(), "after reset, block {block}");
+        }
     }
 }
