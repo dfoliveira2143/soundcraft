@@ -8,21 +8,32 @@ use soundcraft_model::{ClipId, SourceId};
 
 mod about;
 mod clips;
+mod color_palette;
+pub(crate) mod escape;
 mod history;
 mod memory;
+mod plugin_view;
 mod plugins;
+pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset};
+mod step_grid;
+pub(crate) use step_grid::has_keyboard as step_grid_has_keyboard;
 mod tracks;
 mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub use color_palette::PaletteTarget;
+pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
+pub(crate) use midi_editor::fret_has_keyboard;
+pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
 
 pub mod extra_windows;
+pub mod impulse_window;
 pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
@@ -33,7 +44,7 @@ fn panel_header(ui: &mut Ui, title: &str) {
     let t = Tokens::current();
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, t.panel_bg2);
-    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, title, bold(11.5), t.header_text);
+    ui.painter().text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, crate::localization::text(title), bold(11.5), t.header_text);
     ui.painter().line_segment([pos2(r.min.x, r.max.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
 }
 
@@ -84,12 +95,25 @@ fn gutter_scroll<R>(ui: &Ui, gutter: Rect, out: &egui::scroll_area::ScrollAreaOu
     }
 }
 
-/// Floating windows.
+/// Floating windows. Escape closes the topmost of them ([`escape`]).
 pub fn floating(app: &mut SoundApp, ctx: &egui::Context) {
+    escape::begin(app, ctx);
     transport_window(app, ctx);
     big_counter(app, ctx);
     plugin_windows(app, ctx);
     crate::mix_window::send_window(app, ctx);
+    crate::mix_window::output_window(app, ctx);
     about(app, ctx);
     session_info(app, ctx);
+}
+
+/// End of the pass, after every window that can hold a text field has drawn: records whether a menu or a text
+/// field holds the keyboard, so the next pass leaves its Escape to them.
+pub(crate) fn floating_end(ctx: &egui::Context) {
+    escape::end(ctx);
+}
+
+/// After a floating window's `show` outside this module: closes it on this pass's Escape when it is on top.
+pub(crate) fn escape_window<R>(ctx: &egui::Context, shown: &Option<egui::InnerResponse<R>>, open: &mut bool) {
+    escape::window(ctx, shown, open);
 }

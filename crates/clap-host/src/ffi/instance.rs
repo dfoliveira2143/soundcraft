@@ -2,7 +2,13 @@ use super::bundle::Bundle;
 use super::events::{Event, RawEvent, ReadCursor, in_events_get, in_events_size, istream_read, out_events_try_push, transport_event};
 use super::gui::GuiLink;
 use super::host::HostState;
-use super::*;
+use super::{
+    Arc, CLAP_AUDIO_PORT_IS_MAIN, CLAP_PROCESS_ERROR, CStr, CString, ClapError, MAX_PARAMS, MAX_PORT_CHANNELS, MAX_PORTS, Ordering, Transport,
+    c_char, c_void, clap_audio_buffer, clap_audio_port_info, clap_host, clap_input_events, clap_istream, clap_note_port_info, clap_output_events,
+    clap_param_info, clap_plugin, clap_plugin_audio_ports, clap_plugin_latency, clap_plugin_note_ports, clap_plugin_params, clap_plugin_state,
+    clap_process, read_name,
+};
+use super::{CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME, clap_plugin_render};
 
 // ---- audio buffers -------------------------------------------------------------------------
 
@@ -94,6 +100,7 @@ pub(crate) struct Instance {
     pub(super) latency: *const clap_plugin_latency,
     pub(super) notes: *const clap_plugin_note_ports,
     pub(super) state_ext: *const clap_plugin_state,
+    pub(super) render: *const clap_plugin_render,
     pub(super) gui: Arc<GuiLink>,
     pub(super) raw: Vec<RawEvent>,
     /// Parameter values the plugin reported through output events in the current `process`.
@@ -153,6 +160,16 @@ impl Instance {
         unsafe { load(self.plugin, &stream) }
     }
 
+    /// `clap_plugin_render.set`: offline (no realtime pressure) or realtime. `false` without the
+    /// extension or when the plugin can't switch.
+    pub fn set_render_mode(&self, offline: bool) -> bool {
+        // SAFETY: the extension pointer, when non-null, points to a static vtable in the plugin.
+        let Some(set) = (unsafe { self.render.as_ref() }).and_then(|r| r.set) else { return false };
+        let mode = if offline { CLAP_RENDER_OFFLINE } else { CLAP_RENDER_REALTIME };
+        // SAFETY: valid instance, called from the thread that owns it.
+        unsafe { set(self.plugin, mode) }
+    }
+
     /// Runs `on_main_thread` if the plugin asked for a callback.
     pub fn service_callback(&mut self) {
         if self.state.callback.swap(false, Ordering::Relaxed)
@@ -198,13 +215,32 @@ impl Instance {
     }
 
     pub fn value_text(&self, id: u32, value: f64) -> Option<String> {
+        // `value_to_text` is [main-thread].
+        if !super::gui::on_main_thread() {
+            return None;
+        }
         // SAFETY: see `params`.
         let p = unsafe { self.params.as_ref() }?;
         let f = p.value_to_text?;
         let mut buf = [0 as c_char; 128];
-        // SAFETY: valid instance; we pass the buffer's true capacity.
+        // SAFETY: valid instance on the main thread; we pass the buffer's true capacity.
         let ok = unsafe { f(self.plugin, id, value, buf.as_mut_ptr(), buf.len() as u32) };
         ok.then(|| read_name(&buf)).filter(|s| !s.is_empty())
+    }
+
+    pub fn value_from_text(&self, id: u32, text: &str) -> Option<f64> {
+        // `text_to_value` is [main-thread].
+        if !super::gui::on_main_thread() || text.chars().nth(256).is_some() {
+            return None;
+        }
+        // SAFETY: see `params`.
+        let p = unsafe { self.params.as_ref() }?;
+        let f = p.text_to_value?;
+        let text = CString::new(text).ok()?;
+        let mut value = 0.0;
+        // SAFETY: valid instance on the main thread; `text` is NUL-terminated and `value` is writable.
+        let ok = unsafe { f(self.plugin, id, text.as_ptr(), &mut value) };
+        (ok && value.is_finite()).then_some(value)
     }
 
     /// The plugin's audio ports in one direction. A layout beyond `MAX_PORTS` ports or
@@ -312,16 +348,8 @@ impl Instance {
 
     /// Runs one `clap_process` call over `frames` frames. Events must be sorted by time; their
     /// times are made relative to `offset`. Returns the CLAP process status.
-    pub fn process(
-        &mut self,
-        frames: usize,
-        steady_time: i64,
-        inputs: &mut PortBuffers,
-        outputs: &mut PortBuffers,
-        events: &[Event],
-        offset: u32,
-        transport: Option<&Transport>,
-    ) -> Result<i32, ClapError> {
+    pub fn process(&mut self, input: ProcessInput<'_>) -> Result<i32, ClapError> {
+        let ProcessInput { frames, steady_time, inputs, outputs, events, offset, transport } = input;
         if !self.active {
             return Err(ClapError::Process("not active".into()));
         }
@@ -384,6 +412,16 @@ impl Instance {
         self.out_params.clear();
         if status == CLAP_PROCESS_ERROR { Err(ClapError::Process("plugin reported a processing error".into())) } else { Ok(status) }
     }
+}
+
+pub(crate) struct ProcessInput<'a> {
+    pub frames: usize,
+    pub steady_time: i64,
+    pub inputs: &'a mut PortBuffers,
+    pub outputs: &'a mut PortBuffers,
+    pub events: &'a [Event],
+    pub offset: u32,
+    pub transport: Option<&'a Transport>,
 }
 
 impl Drop for Instance {

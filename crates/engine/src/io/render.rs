@@ -1,13 +1,31 @@
 use super::import::add_source;
 #[cfg(test)]
-use super::midi::{MAX_MIDI_METERS, import_midi_bytes};
-use super::*;
+use super::midi::{MAX_MIDI_METERS, MAX_MIDI_TEMPOS, MAX_MIDI_TRACKS, import_midi_bytes};
+use super::{AudioBuffer, Clip, ClipContent, Engine, EngineError, FileFormat, Range, Result, Samples, Session, TrackId, TrackKind};
 
-/// Consolidate `r` on a track into one new clip backed by a rendered source. The clip covers the
-/// whole range, silence included; a range too long to render is refused rather than shortened.
+/// Render one track and reject unreadable streamed media before replacing or exporting audio.
+pub(crate) fn render_track_checked(
+    s: &Session,
+    track: TrackId,
+    range: Range,
+    label: &str,
+    render: impl FnOnce(&Session, TrackId, Range) -> Vec<Vec<f32>>,
+) -> Result<Vec<Vec<f32>>> {
+    let before = soundcraft_mix::track_read_failures(s, track, range);
+    let audio = render(s, track, range);
+    if soundcraft_mix::track_read_failures(s, track, range) > before {
+        return Err(EngineError::Io(format!("{label}: a streamed source could not be read")));
+    }
+    Ok(audio)
+}
+
+/// Consolidate `r` on an audio playlist into a clip backed by a rendered source. The clip covers
+/// the whole range, silence included; a range too long to render is refused rather than shortened.
 pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bool> {
     let s = e.session();
-    let Some(tr) = s.track(t).filter(|tr| tr.kind.has_playlist() && !tr.kind.is_midi()) else { return Ok(false) };
+    let Some(tr) = s.track(t).filter(|tr| tr.kind.has_playlist() && !tr.kind.is_midi() && tr.kind != TrackKind::Video) else {
+        return Ok(false);
+    };
     let start = r.start.max(0);
     let len = r.end.saturating_sub(start);
     if len <= 0 {
@@ -19,7 +37,7 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
         return Err(crate::cmd::bad(cmd, format!("selection is too long to consolidate on `{}` (at most {secs:.0} s)", tr.name)));
     }
     let r = Range::new(start, start + len);
-    let audio = soundcraft_mix::render_clips(s, t, r);
+    let audio = render_track_checked(s, t, r, &tr.name, soundcraft_mix::render_clips)?;
     if audio.iter().any(|ch| ch.len() as i64 != len) {
         return Err(EngineError::Internal(cmd.to_string(), "consolidate rendered the wrong length".into()));
     }
@@ -31,6 +49,56 @@ pub fn consolidate(e: &mut Engine, cmd: &str, t: TrackId, r: Range) -> Result<bo
     let cid = s.new_clip_id();
     crate::edit::place_clip(s, t, Clip::audio(cid, name, src, 0, r.start, r.len()));
     Ok(true)
+}
+
+/// A new stereo track called `name` that plays the clips of the mono tracks `left` and `right`, one on
+/// each side. Clips of the two that touch or overlap in time become one stereo clip.
+pub fn merge_to_stereo(e: &mut Engine, cmd: &str, left: TrackId, right: TrackId, name: &str) -> Result<TrackId> {
+    let s = e.session();
+    let mut spans = Vec::new();
+    for c in [left, right].into_iter().filter_map(|t| s.track(t)).flat_map(|t| t.clips()) {
+        if c.muted || c.length <= 0 || c.end() <= 0 {
+            continue;
+        }
+        // Missing audio would render as silence and pass for a good merge.
+        if c.source().is_some_and(|source| s.pool.get(source).is_none()) {
+            return Err(crate::cmd::bad(cmd, format!("audio unavailable for clip `{}`", c.name)));
+        }
+        spans.push(Range::new(c.start.max(0), c.end()));
+    }
+    spans.sort_by_key(|r| r.start);
+    let mut joined: Vec<Range> = Vec::new();
+    for r in spans {
+        match joined.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => joined.push(r),
+        }
+    }
+    let total = joined.iter().fold(0, |n: Samples, r| n.saturating_add(r.len()));
+    refuse_longer(s, cmd, name, "merge", total, render_limit(2))?;
+    let mut rendered = Vec::with_capacity(joined.len());
+    for r in joined {
+        let mut channels = Vec::with_capacity(2);
+        for t in [left, right] {
+            channels.extend(render_track_checked(s, t, r, name, soundcraft_mix::render_clips)?);
+        }
+        if channels.len() != 2 || channels.iter().any(|ch| ch.len() as i64 != r.len()) {
+            return Err(EngineError::Internal(cmd.to_string(), "the merge rendered the wrong length".into()));
+        }
+        rendered.push((r, channels));
+    }
+    let s = e.session_mut();
+    let track = s.add_track(TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some(name));
+    crate::no_input::assign_first_input(s, track);
+    let many = rendered.len() > 1;
+    for (i, (r, channels)) in rendered.into_iter().enumerate() {
+        let clip_name = if many { format!("{name}-{:02}", i + 1) } else { name.to_owned() };
+        let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels };
+        let source = add_source(s, &format!("{clip_name}.wav"), buf, None, FileFormat::Wav);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, track, Clip::audio(id, clip_name, source, 0, r.start, r.len()));
+    }
+    Ok(track)
 }
 
 /// The most frames of `channels`-channel audio one offline render holds.
@@ -47,8 +115,9 @@ pub fn refuse_longer(s: &Session, cmd: &str, name: &str, verb: &str, len: Sample
     Err(crate::cmd::bad(cmd, format!("`{name}` is too long to {verb} (at most {secs:.0} s)")))
 }
 
-/// Render clip gain into a new source and reset the clip's gain.
-pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId) -> Result<bool> {
+/// Render clip gain into a new source and reset the clip's gain. With `effects` the clip's effects go into it too, for
+/// the caller to take off the clip; without, they stay on the clip alone, so they are not heard twice.
+pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId, effects: bool) -> Result<bool> {
     let s = e.session();
     let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
     if !c.is_audio() {
@@ -62,7 +131,10 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
     if let Some(pl) = tmp.track_mut(t).and_then(|x| x.playlist_mut()) {
         pl.clips = vec![c2];
     }
-    let audio = soundcraft_mix::render_clips(&tmp, t, c.range());
+    if !effects {
+        tmp.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
+    }
+    let audio = render_track_checked(&tmp, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
     let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
     let s = e.session_mut();
     let src = add_source(s, &format!("{}_gain", c.name), buf, None, FileFormat::Wav);
@@ -81,7 +153,9 @@ pub fn render_clip_gain(e: &mut Engine, cmd: &str, id: soundcraft_model::ClipId)
 pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
     let s = e.session();
     let Some(tr) = s.track(t) else { return Ok(None) };
-    if !tr.kind.is_audio_path() || tr.kind == TrackKind::Master {
+    // A MIDI track with an instrument of its own sounds as an instrument track does.
+    let sounds = tr.kind.is_audio_path() || (tr.kind.is_midi() && tr.instrument.is_some());
+    if !sounds || tr.kind == TrackKind::Master {
         return Ok(None);
     }
     let end = tr.clips().iter().map(Clip::end).max().unwrap_or(0);
@@ -104,7 +178,7 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         return Err(too_long());
     }
     let range = Range::new(0, end);
-    let audio = soundcraft_mix::render_track_pre_fader(s, t, range);
+    let audio = render_track_checked(s, t, range, &tr.name, soundcraft_mix::render_track_pre_fader)?;
     if audio.len() != fmt.channels() || audio.iter().any(|channel| channel.len() != frames) {
         return Err(EngineError::Io("track commit did not render the complete channel format and range".into()));
     }
@@ -123,6 +197,9 @@ pub fn commit_track(e: &mut Engine, t: TrackId) -> Result<Option<TrackId>> {
         ntr.mixer.volume_db = mixer.volume_db;
         ntr.mixer.output = mixer.output.clone();
         ntr.mixer.sends = mixer.sends.clone();
+        // The clip is rendered without the VCA master (it is inactive in that render), so the
+        // committed track keeps following it live.
+        ntr.mixer.vca = mixer.vca;
         if let Some(pl) = ntr.playlist_mut() {
             pl.clips.push(Clip::audio(cid, name, src, 0, 0, range.len()));
         }
@@ -178,12 +255,104 @@ mod name_tests {
     }
 
     #[test]
+    fn a_midi_file_with_stray_bytes_after_its_last_track_is_imported() {
+        // #1528: a complete format-0 file followed by two line feeds, too short to be a chunk.
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf { format: 0, tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
+        let mut bytes = soundcraft_midi::write_smf(&smf).unwrap();
+        bytes.extend_from_slice(b"\n\n");
+        let mut e = Engine::default();
+        let ids = import_midi_bytes(&mut e, &bytes, 0, true).unwrap();
+        assert_eq!(ids.len(), 1);
+        match &e.session().track(ids[0]).unwrap().clips()[0].content {
+            ClipContent::Midi { sequence } => assert_eq!(sequence.notes, vec![note]),
+            _ => panic!("expected a MIDI clip"),
+        }
+        // Something that is no MIDI file is still refused, and leaves the session as it was.
+        let mut e = Engine::default();
+        assert!(import_midi_bytes(&mut e, b"RIFF\0\0\0\0WAVE", 0, true).is_err());
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
+    fn a_midi_file_past_the_track_limit_is_refused_even_with_stray_bytes() {
+        // Read leniently, the tracks past the limit would be left out without a word: the note in
+        // the last one would be lost. The file stays refused, and the session as it was.
+        let tracks = soundcraft_midi::MAX_TRACKS + 1;
+        let mut bytes = b"MThd\0\0\0\x06\0\x01".to_vec();
+        bytes.extend_from_slice(&u16::try_from(tracks).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&960u16.to_be_bytes());
+        for _ in 1..tracks {
+            bytes.extend_from_slice(b"MTrk\0\0\0\x04\0\xFF\x2F\0");
+        }
+        // A note on, a quarter note later its note off, then End of Track.
+        bytes.extend_from_slice(b"MTrk\0\0\0\x0D\0\x90\x3C\x64\x87\x40\x80\x3C\x40\0\xFF\x2F\0");
+        bytes.extend_from_slice(b"\n\n");
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
+        assert!(err.to_string().contains("too many tracks"), "{err}");
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
+    fn a_midi_file_past_the_event_limit_is_refused_after_a_damaged_track() {
+        // The strict reader stops at track 1's damage, before track 2 reaches the event limit; read
+        // leniently, track 2's note after the limit (pitch 72) would be lost without a word.
+        let mut damaged = b"\0\x3C\x40".to_vec(); // a data byte with no status before it
+        damaged.extend_from_slice(b"\0\xFF\x2F\0");
+        let mut long = b"\0\x90\x3C\x64".to_vec();
+        for _ in 0..soundcraft_midi::MAX_EVENTS {
+            long.extend_from_slice(b"\0\x3C\0"); // running status: note off
+        }
+        long.extend_from_slice(b"\0\x90\x48\x64\x87\x40\x80\x48\x40\0\xFF\x2F\0");
+        let mut bytes = b"MThd\0\0\0\x06\0\x01\0\x02\x03\xC0".to_vec();
+        for body in [&damaged, &long] {
+            bytes.extend_from_slice(b"MTrk");
+            bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(body);
+        }
+        assert!(!matches!(soundcraft_midi::read_smf(&bytes), Err(soundcraft_midi::MidiError::TooManyEvents(_)) | Ok(_)));
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &bytes, 0, true).unwrap_err();
+        assert!(err.to_string().contains("events"), "{err}");
+        assert!(e.session().tracks.is_empty());
+    }
+
+    #[test]
     fn midi_longer_than_a_day_is_refused() {
         let held = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: (1 << 28) - 1 };
         let sequence = soundcraft_midi::Sequence { notes: vec![held], ..Default::default() };
         let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], ..Default::default() };
         let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, false).unwrap_err();
         assert!(err.to_string().contains("longer than 24 hours"), "{err}");
+    }
+
+    #[test]
+    fn a_refused_midi_file_leaves_the_session_untouched() {
+        // Track 1 fits; track 2 is longer than a day. Before the import is refused, nothing of
+        // track 1, nor the file's tempo and meter changes, may have reached the session.
+        let note = |length| soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length };
+        let short = soundcraft_midi::Sequence { notes: vec![note(960)], ..Default::default() };
+        let held = soundcraft_midi::Sequence { notes: vec![note((1 << 28) - 1)], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![
+                soundcraft_midi::SmfTrack { name: "fits".into(), sequence: short },
+                soundcraft_midi::SmfTrack { name: "too long".into(), sequence: held },
+            ],
+            tempos: vec![(0, 91.0)],
+            meters: vec![(0, 7, 8)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let before = e.session().clone();
+        let (revision, dirty) = (e.revision, e.is_dirty());
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
+        assert!(err.to_string().contains("MIDI track 2: longer than 24 hours"), "{err}");
+        assert_eq!(e.session().tracks.len(), before.tracks.len());
+        assert_eq!(e.session().tempo, before.tempo);
+        assert_eq!(*e.session(), before);
+        assert_eq!((e.revision, e.is_dirty()), (revision, dirty), "a refused file is not an edit");
     }
 
     #[test]
@@ -194,6 +363,77 @@ mod name_tests {
         let smf = soundcraft_midi::Smf { tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }], meters, ..Default::default() };
         let err = import_midi_bytes(&mut Engine::default(), &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap_err();
         assert!(err.to_string().contains("meter changes"), "{err}");
+    }
+
+    /// A MIDI file with more tempo changes than MAX_MIDI_TEMPOS is refused without mutating the session.
+    #[test]
+    fn midi_with_more_tempo_changes_than_performances_have_is_refused() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence: sequence.clone() }],
+            tempos: (0..n as i64).map(|beat| (beat * 960, 100.0 + (beat % 40) as f64)).collect(),
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS + 1)).unwrap(), 0, true).unwrap_err();
+        assert!(err.to_string().contains("tempo changes"), "{err}");
+        assert_eq!((e.session().tempo.tempos().len(), e.session().tracks.len()), (1, 0), "nothing is imported");
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TEMPOS)).unwrap(), 0, true).unwrap();
+        assert_eq!(e.session().tempo.tempos().len(), MAX_MIDI_TEMPOS);
+    }
+
+    /// A MIDI file with more tracks than MAX_MIDI_TRACKS is refused without mutating the session.
+    #[test]
+    fn midi_with_more_tracks_than_supported_is_refused() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = |n: usize| soundcraft_midi::Smf {
+            tracks: (0..n).map(|i| soundcraft_midi::SmfTrack { name: format!("Tr {i}"), sequence: sequence.clone() }).collect(),
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        let err = import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS + 1)).unwrap(), 0, false).unwrap_err();
+        assert!(err.to_string().contains("tracks"), "{err}");
+        assert_eq!(e.session().tracks.len(), 0, "no tracks imported");
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf(MAX_MIDI_TRACKS)).unwrap(), 0, false).unwrap();
+        assert_eq!(e.session().tracks.len(), MAX_MIDI_TRACKS);
+    }
+
+    /// Consecutive equal tempo events in a MIDI file are collapsed to actual tempo changes.
+    #[test]
+    fn midi_collapses_equal_consecutive_tempos() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+            tempos: vec![(0, 120.0), (960, 120.0), (1920, 140.0), (2880, 140.0), (3840, 100.0)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        let tempos = e.session().tempo.tempos();
+        assert_eq!(tempos.len(), 3);
+        assert!((tempos[0].bpm - 120.0).abs() < 1e-3);
+        assert!((tempos[1].bpm - 140.0).abs() < 1e-3);
+        assert!((tempos[2].bpm - 100.0).abs() < 1e-3);
+    }
+
+    /// A MIDI file replaces an existing session tempo event even if the MIDI file has consecutive equal tempos.
+    #[test]
+    fn midi_import_replaces_differing_existing_session_tempo() {
+        let note = soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 };
+        let sequence = soundcraft_midi::Sequence { notes: vec![note], ..Default::default() };
+        let smf = soundcraft_midi::Smf {
+            tracks: vec![soundcraft_midi::SmfTrack { name: String::new(), sequence }],
+            tempos: vec![(0, 120.0), (960, 120.0)],
+            ..Default::default()
+        };
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_tempo(960, 80.0).unwrap();
+        assert_eq!(e.session().tempo.tempo_at_tick(960), 80.0);
+        import_midi_bytes(&mut e, &soundcraft_midi::write_smf(&smf).unwrap(), 0, true).unwrap();
+        assert_eq!(e.session().tempo.tempo_at_tick(960), 120.0);
     }
 
     #[test]
