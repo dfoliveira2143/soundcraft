@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    CLAP_BEATTIME_FACTOR, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_PARAM_VALUE,
+    CLAP_EVENT_TRANSPORT, CLAP_SECTIME_FACTOR, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, MAX_STATE_BYTES, Transport, c_void, clap_event_header,
+    clap_event_midi, clap_event_note, clap_event_param_value, clap_event_transport, clap_input_events, clap_istream, clap_ostream,
+    clap_output_events,
+};
 
 // ---- events --------------------------------------------------------------------------------
 
@@ -12,11 +18,13 @@ pub(crate) enum Event {
     },
     NoteOn {
         time: u32,
+        channel: u8,
         key: u8,
         velocity: f64,
     },
     NoteOff {
         time: u32,
+        channel: u8,
         key: u8,
     },
     /// A raw MIDI 1.0 message (for plugins whose note port speaks only MIDI).
@@ -76,19 +84,19 @@ impl RawEvent {
                 key: -1,
                 value,
             }),
-            Event::NoteOn { time, key, velocity } => RawEvent::Note(clap_event_note {
+            Event::NoteOn { time, channel, key, velocity } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_ON, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity,
             }),
-            Event::NoteOff { time, key } => RawEvent::Note(clap_event_note {
+            Event::NoteOff { time, channel, key } => RawEvent::Note(clap_event_note {
                 header: header(size_of::<clap_event_note>(), CLAP_EVENT_NOTE_OFF, time),
                 note_id: -1,
                 port_index: 0,
-                channel: 0,
+                channel: i16::from(channel),
                 key: i16::from(key),
                 velocity: 0.0,
             }),
